@@ -103,7 +103,6 @@ Adding `[packet]` enables NFQUEUE processing. Include this table when using the 
 | `tls` | `true` | Split TCP segments around TLS ClientHello fields. |
 | `mmtls` | `true` | Split TCP segments at MMTLS record headers. |
 | `quic` | `true` | Reorder QUIC Initial CRYPTO frames and use IP fragmentation when needed. |
-| `spoof` | `true` | Inject decoy TLS ClientHellos and hostname fragments. |
 
 ## nftables rules
 

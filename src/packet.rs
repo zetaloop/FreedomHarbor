@@ -3,21 +3,13 @@ use std::{
     future::pending,
     net::{IpAddr, SocketAddr},
     ops::Range,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 use anyhow::{Context, Result, ensure};
 use etherparse::{
-    IpFragOffset, IpHeaders, IpNumber, Ipv4Header, Ipv6FragmentHeader, Ipv6Header, TcpHeader,
-    TcpOptionElement, TransportHeader, UdpSlice, checksum::Sum16BitWords,
-};
-use rustls::{
-    ClientConfig, ClientConnection, RootCertStore,
-    crypto::aws_lc_rs::{self, kx_group},
-    pki_types::ServerName,
+    IpFragOffset, IpHeaders, IpNumber, Ipv6FragmentHeader, TcpHeader, TransportHeader, UdpSlice,
+    checksum::Sum16BitWords,
 };
 use socket2::{Domain, Protocol as SocketProtocol, Socket, Type};
 use tokio::{
@@ -52,13 +44,7 @@ struct Flow {
     layouts: Vec<Layout>,
     server: Option<ServerHello>,
     mark: u32,
-    peer: Option<Peer>,
-    spoofed: bool,
-}
-
-struct Peer {
     acknowledged: Option<u64>,
-    mss: usize,
 }
 
 struct Hello {
@@ -81,11 +67,7 @@ enum Header {
     Payload(u64),
     Name(usize),
     Value,
-    Host {
-        start: u64,
-        label: u64,
-        split: Option<u64>,
-    },
+    Host { label: u64, split: Option<u64> },
     Line,
     End,
 }
@@ -94,7 +76,6 @@ enum Header {
 struct Layout {
     range: Range<u64>,
     cuts: Vec<u64>,
-    hosts: Vec<(u64, Range<u64>)>,
 }
 
 struct Frame<'a> {
@@ -109,25 +90,9 @@ struct Sender {
     identification: AtomicU32,
 }
 
-struct Spoof {
-    tls: Arc<ClientConfig>,
-    name: ServerName<'static>,
-}
-
-struct Injection {
-    sequence: u32,
-    payload: Vec<u8>,
-    maximum: usize,
-    offset: Option<usize>,
-}
-
 enum Action {
     Accept,
-    Split {
-        layout: Layout,
-        offset: u64,
-        injection: Option<Injection>,
-    },
+    Split { layout: Layout, offset: u64 },
     Replace(Vec<u8>),
     Fragment(Vec<Vec<u8>>, SocketAddr),
 }
@@ -247,18 +212,12 @@ impl Request {
                         };
                     } else {
                         self.header = Header::Host {
-                            start: position,
                             label: position,
                             split: None,
                         };
-                        layout.hosts.push((position, position..self.position));
                     }
                 }
-                Header::Host {
-                    start,
-                    label,
-                    split,
-                } => {
+                Header::Host { label, split } => {
                     if byte == b':' || byte.is_ascii_whitespace() {
                         if let Some(split) = split {
                             layout.cuts.push(*split);
@@ -268,19 +227,9 @@ impl Request {
                         } else {
                             Header::Line
                         };
-                    } else {
-                        if byte == b'.' {
-                            *split = Some(*label + ((position - *label) / 2).max(1));
-                            *label = self.position;
-                        }
-                        if let Some((host, range)) = layout.hosts.last_mut()
-                            && host == start
-                            && range.end == position
-                        {
-                            range.end = self.position;
-                        } else {
-                            layout.hosts.push((*start, position..self.position));
-                        }
+                    } else if byte == b'.' {
+                        *split = Some(*label + ((position - *label) / 2).max(1));
+                        *label = self.position;
                     }
                 }
             }
@@ -311,7 +260,6 @@ pub async fn run(config: Option<&Packet>) -> Result<()> {
         return pending().await;
     };
     let mut queue = Queue::open(config.queue).await?;
-    let spoof = config.spoof.then(Spoof::new).transpose()?;
     let sender = Sender::new()?;
     let mut flows = HashMap::<Connection, Flow>::new();
     let mut synchronizing = JoinSet::new();
@@ -373,7 +321,7 @@ pub async fn run(config: Option<&Packet>) -> Result<()> {
                     None
                 };
                 let action = frame.as_ref().map_or(Ok(Action::Accept), |frame| {
-                    process(config, spoof.as_ref(), &sender, flow, &packet, frame)
+                    process(config, &sender, flow, &packet, frame)
                 });
                 let action = match action {
                     Ok(action) => action,
@@ -387,27 +335,17 @@ pub async fn run(config: Option<&Packet>) -> Result<()> {
                 }
                 match action {
                     Action::Accept => queue.verdict(&packet, Verdict::Accept, None).await?,
-                    Action::Split {
-                        layout,
-                        offset,
-                        injection,
-                    } => {
-                        let spoofed = injection.is_some();
+                    Action::Split { layout, offset } => {
                         let verdict = match layout
                             .send(
                                 frame.as_ref().expect("parsed packet"),
                                 &sender,
-                                spoof.as_ref().map(|spoof| (spoof, &*flow)),
                                 offset,
                                 packet.output,
-                                injection,
                             )
                             .await
                         {
-                            Ok(verdict) => {
-                                flow.spoofed |= spoofed;
-                                verdict
-                            }
+                            Ok(verdict) => verdict,
                             Err(error) => {
                                 warn!(?error, "packet processing failed");
                                 Verdict::Accept
@@ -437,7 +375,6 @@ pub async fn run(config: Option<&Packet>) -> Result<()> {
 
 fn process(
     config: &Packet,
-    spoof: Option<&Spoof>,
     sender: &Sender,
     flow: &mut Flow,
     packet: &netfilter::Packet,
@@ -467,23 +404,19 @@ fn process(
             if packet.reply
                 && tcp.ack
                 && let Some((sequence, reference)) = flow.position
-                && let Some(peer) = &mut flow.peer
             {
                 let distance = i64::from(tcp.acknowledgment_number.wrapping_sub(sequence) as i32);
                 if let Some(position) = reference.checked_add_signed(distance)
                     && position <= reference
                 {
-                    peer.acknowledged =
-                        Some(peer.acknowledged.map_or(position, |old| old.max(position)));
+                    flow.acknowledged =
+                        Some(flow.acknowledged.map_or(position, |old| old.max(position)));
                     if flow.request.is_some() && flow.server.is_none() && flow.hello.is_none() {
                         flow.layouts.retain(|layout| layout.range.end > position);
                         if flow.mark & STATE == HANDSHAKE && flow.layouts.is_empty() {
                             flow.mark &= !STATE;
                         }
                     }
-                }
-                if tcp.syn {
-                    peer.mss = peer.mss.min(mss(tcp, &frame.ip));
                 }
             }
             if tcp.syn {
@@ -494,11 +427,7 @@ fn process(
                     flow.position = Some((tcp.sequence_number.wrapping_add(1), 0));
                     flow.layouts.clear();
                     flow.mark = tcp.sequence_number.wrapping_add(1) & SEQUENCE;
-                    flow.peer = Some(Peer {
-                        acknowledged: None,
-                        mss: mss(tcp, &frame.ip),
-                    });
-                    flow.spoofed = false;
+                    flow.acknowledged = None;
                 }
                 return Ok(Action::Accept);
             }
@@ -563,11 +492,10 @@ fn process(
                     .request
                     .get_or_insert_with(|| Request::new(position))
                     .feed(position, frame.payload, config);
-                if !layout.cuts.is_empty() || !layout.hosts.is_empty() {
+                if !layout.cuts.is_empty() {
                     flow.layouts.push(Layout {
                         range: layout.range.clone(),
                         cuts: layout.cuts.clone(),
-                        hosts: layout.hosts.clone(),
                     });
                     flow.mark = (flow.mark & !STATE) | HANDSHAKE;
                 }
@@ -578,25 +506,17 @@ fn process(
                     ..Layout::default()
                 }
             };
-            if known || !layout.cuts.is_empty() || !layout.hosts.is_empty() {
+            if known || !layout.cuts.is_empty() {
                 layout.cuts.extend(
                     flow.layouts
                         .iter()
                         .flat_map(|layout| layout.cuts.iter().copied())
                         .filter(|&cut| cut > position && cut < end),
                 );
-                layout.hosts.extend(flow.layouts.iter().flat_map(|layout| {
-                    layout
-                        .hosts
-                        .iter()
-                        .filter(|(_, range)| position < range.end && end > range.start)
-                        .cloned()
-                }));
                 layout.normalize();
                 return Ok(Action::Split {
                     layout,
                     offset: position,
-                    injection: None,
                 });
             }
             if flow.hello.is_none() && matches!(frame.payload.first(), Some(20 | 22)) {
@@ -644,12 +564,10 @@ fn process(
                             flow.layouts.push(Layout {
                                 range: layout.range.clone(),
                                 cuts: layout.cuts.clone(),
-                                hosts: layout.hosts.clone(),
                             });
                             return Ok(Action::Split {
                                 layout,
                                 offset: position,
-                                injection: None,
                             });
                         }
                         Err(Parse::Incomplete) => {
@@ -660,7 +578,6 @@ fn process(
                             return Ok(Action::Split {
                                 layout,
                                 offset: position,
-                                injection: None,
                             });
                         }
                         Err(Parse::Invalid) => {}
@@ -672,40 +589,16 @@ fn process(
                     .map(|start| hello.position + start as u64 + 2)
                     .into_iter()
                     .collect();
-                let mut injection = None;
                 let ready = match Records::parse(&hello.data) {
                     Ok(parsed) => {
                         if !hello.started {
                             flow.server = Some(ServerHello::new(tcp.acknowledgment_number));
                             hello.started = true;
-                            if !flow.spoofed
-                                && let Some(spoof) = spoof
-                            {
-                                match spoof.prepare(frame, &hello, flow, position) {
-                                    Ok(prepared) => injection = prepared,
-                                    Err(error) => warn!(?error, "TLS spoof preparation failed"),
-                                }
-                            }
                         }
                         if config.tls
                             && let Some(split) = parsed.split
                         {
                             layout.cuts.push(hello.position + split as u64);
-                        }
-                        if config.tls
-                            && let Some(sni) = &parsed.hello.sni
-                        {
-                            let mut ranges = parsed.ranges(sni.clone()).peekable();
-                            if let Some(first) = ranges.peek() {
-                                let host = hello.position + first.start as u64;
-                                layout.hosts.extend(ranges.map(|range| {
-                                    (
-                                        host,
-                                        hello.position + range.start as u64
-                                            ..hello.position + range.end as u64,
-                                    )
-                                }));
-                            }
                         }
                         parsed.hello.ready
                     }
@@ -716,33 +609,24 @@ fn process(
                             flow.server = None;
                         }
                         layout.cuts.clear();
-                        layout.hosts.clear();
                         true
                     }
                 };
                 if ready || tcp.fin {
-                    if !layout.cuts.is_empty() || !layout.hosts.is_empty() {
+                    if !layout.cuts.is_empty() {
                         flow.layouts.push(Layout {
                             range: layout.range.clone(),
                             cuts: layout.cuts.clone(),
-                            hosts: layout.hosts.clone(),
                         });
                     }
                 } else {
                     flow.hello = Some(hello);
                 }
-                if injection.is_some()
-                    || layout
-                        .hosts
-                        .iter()
-                        .any(|(_, range)| range.start < end && position < range.end)
-                    || layout.cuts.iter().any(|&cut| cut > position && cut < end)
-                {
+                if layout.cuts.iter().any(|&cut| cut > position && cut < end) {
                     layout.normalize();
                     return Ok(Action::Split {
                         layout,
                         offset: position,
-                        injection,
                     });
                 }
                 return Ok(Action::Accept);
@@ -821,134 +705,18 @@ impl Frame<'_> {
     }
 }
 
-impl Spoof {
-    fn new() -> Result<Self> {
-        let mut provider = aws_lc_rs::default_provider();
-        provider.kx_groups = vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
-        let mut tls = ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(RootCertStore::empty())
-            .with_no_client_auth();
-        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        Ok(Self {
-            tls: Arc::new(tls),
-            name: ServerName::try_from("example.com")?,
-        })
-    }
-
-    fn payload(&self) -> Result<Vec<u8>> {
-        let mut connection = ClientConnection::new(Arc::clone(&self.tls), self.name.clone())?;
-        let mut payload = Vec::new();
-        connection.write_tls(&mut payload)?;
-        Ok(payload)
-    }
-
-    fn prepare(
-        &self,
-        frame: &Frame<'_>,
-        hello: &Hello,
-        flow: &Flow,
-        offset: u64,
-    ) -> Result<Option<Injection>> {
-        let (Some(peer), Some((sequence, reference))) = (&flow.peer, flow.position) else {
-            return Ok(None);
-        };
-        let Some(acknowledged) = peer.acknowledged else {
-            return Ok(None);
-        };
-        let TransportHeader::Tcp(original) = &frame.transport else {
-            return Ok(None);
-        };
-        let mut payload = self.payload()?;
-        let length = payload.len();
-        let prefix = hello.position <= acknowledged
-            && offset >= hello.position
-            && offset <= hello.position + hello.data.len() as u64
-            && acknowledged < offset + frame.payload.len() as u64;
-        if prefix {
-            payload.extend_from_slice(
-                &hello.data[(acknowledged - hello.position) as usize
-                    ..(acknowledged.max(offset) - hello.position) as usize],
-            );
-        }
-        if reference - acknowledged + length as u64 >= 1 << 31 {
-            return Ok(None);
-        }
-        let base = match &frame.ip {
-            IpHeaders::Ipv4(_, _) => Ipv4Header::MIN_LEN,
-            IpHeaders::Ipv6(_, _) => Ipv6Header::LEN,
-        };
-        let extra = frame.ip.header_len() - base + original.header_len() - TcpHeader::MIN_LEN;
-        let maximum = peer
-            .mss
-            .checked_sub(extra)
-            .context("TCP headers exceed MSS")?;
-        ensure!(maximum != 0, "MSS has no payload space");
-        Ok(Some(Injection {
-            sequence: sequence
-                .wrapping_sub((reference - acknowledged) as u32)
-                .wrapping_sub(length as u32),
-            payload,
-            maximum,
-            offset: prefix.then_some(acknowledged.saturating_sub(offset) as usize),
-        }))
-    }
-}
-
-impl Injection {
-    async fn send(
-        &self,
-        frame: &Frame<'_>,
-        original: &TcpHeader,
-        sender: &Sender,
-        interface: u32,
-    ) -> Result<()> {
-        let mut sent = 0;
-        for chunk in self.payload.rchunks(self.maximum).rev() {
-            let last = sent + chunk.len() == self.payload.len();
-            let sequence = self.sequence.wrapping_add(sent as u32);
-            let mut tcp = TcpHeader::new(
-                original.source_port,
-                original.destination_port,
-                sequence,
-                original.window_size,
-            );
-            tcp.acknowledgment_number = original.acknowledgment_number;
-            tcp.ack = true;
-            tcp.psh = last;
-            tcp.options = original.options.clone();
-            sender.segment(frame, tcp, chunk, interface, true).await?;
-            sent += chunk.len();
-        }
-        debug!("TLS ClientHello spoofed");
-        Ok(())
-    }
-}
-
 impl Layout {
     fn normalize(&mut self) {
         self.cuts.sort_unstable();
         self.cuts.dedup();
-        self.hosts
-            .sort_unstable_by_key(|(host, range)| (*host, range.start));
-        self.hosts.dedup_by(|(host, range), (previous, before)| {
-            if host == previous && range.start <= before.end {
-                before.end = before.end.max(range.end);
-                true
-            } else {
-                false
-            }
-        });
     }
 
     async fn send(
         &self,
         frame: &Frame<'_>,
         sender: &Sender,
-        spoof: Option<(&Spoof, &Flow)>,
         offset: u64,
         interface: u32,
-        injection: Option<Injection>,
     ) -> Result<Verdict> {
         let TransportHeader::Tcp(original) = &frame.transport else {
             return Ok(Verdict::Accept);
@@ -962,99 +730,12 @@ impl Layout {
                 .filter(|&cut| cut > 0 && cut < frame.payload.len()),
         );
         positions.push(frame.payload.len());
-        let mut hosts = Vec::new();
-        if let Some((spoof, flow)) = spoof
-            && let Some((sequence, reference)) = flow.position
-            && let Some(acknowledged) = flow.peer.as_ref().and_then(|peer| peer.acknowledged)
-        {
-            for parts in self.hosts.chunk_by(|left, right| left.0 == right.0) {
-                let ranges: Vec<_> = parts
-                    .iter()
-                    .filter_map(|(_, range)| {
-                        let begin = range.start.max(offset);
-                        let end = range.end.min(offset + frame.payload.len() as u64);
-                        (begin < end).then(|| (begin - offset) as usize..(end - offset) as usize)
-                    })
-                    .collect();
-                let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
-                    continue;
-                };
-                let range = first.start..last.end;
-                let distance = reference - acknowledged + range.len() as u64;
-                if distance >= 1 << 31 {
-                    continue;
-                }
-                let mut payload = vec![0; range.len()];
-                spoof
-                    .tls
-                    .crypto_provider()
-                    .secure_random
-                    .fill(&mut payload)
-                    .map_err(|error| anyhow::anyhow!("hostname generation failed: {error:?}"))?;
-                let mut cursor = range.start;
-                for part in ranges {
-                    payload[cursor - range.start..part.start - range.start]
-                        .copy_from_slice(&frame.payload[cursor..part.start]);
-                    for position in part.clone() {
-                        let byte = &mut payload[position - range.start];
-                        let original = frame.payload[position].to_ascii_lowercase();
-                        *byte = b'a' + *byte % 26;
-                        if original == b'.' {
-                            *byte = b'.';
-                        } else if *byte == original {
-                            *byte = b'a' + (*byte - b'a' + 1) % 26;
-                        }
-                    }
-                    cursor = part.end;
-                }
-                let mut tcp = TcpHeader::new(
-                    original.source_port,
-                    original.destination_port,
-                    sequence.wrapping_sub(distance as u32),
-                    original.window_size,
-                );
-                tcp.acknowledgment_number = original.acknowledgment_number;
-                tcp.ack = true;
-                tcp.psh = true;
-                tcp.options = original.options.clone();
-                positions.extend([range.start, range.end]);
-                hosts.push((range, tcp, payload));
-            }
-        }
         positions.sort_unstable();
         positions.dedup();
-        if let Some(mut injection) = injection {
-            if let Some(start) = injection.offset {
-                let end = positions
-                    .iter()
-                    .copied()
-                    .find(|&cut| cut > start)
-                    .expect("TCP split position");
-                let length = injection.maximum - injection.payload.len().min(injection.maximum - 1);
-                let end = end.min(start + length);
-                injection
-                    .payload
-                    .extend_from_slice(&frame.payload[start..end]);
-            }
-            injection.send(frame, original, sender, interface).await?;
-        }
-        if positions.len() == 2 && hosts.is_empty() {
+        if positions.len() == 2 {
             return Ok(Verdict::Accept);
         }
-        for index in 0..positions.len() - 1 {
-            let index = if hosts.is_empty() {
-                positions.len() - 2 - index
-            } else {
-                index
-            };
-            let span = &positions[index..index + 2];
-            if let Some((_, tcp, payload)) =
-                hosts.iter().find(|(range, _, _)| range.start == span[0])
-            {
-                sender
-                    .segment(frame, tcp.clone(), payload, interface, true)
-                    .await?;
-            }
+        for span in positions.windows(2).rev() {
             let mut tcp = original.clone();
             tcp.sequence_number = tcp.sequence_number.wrapping_add(span[0] as u32);
             tcp.fin &= span[1] == frame.payload.len();
@@ -1065,20 +746,8 @@ impl Layout {
                 tcp.urg = tcp.urgent_pointer != 0;
             }
             sender
-                .segment(
-                    frame,
-                    tcp,
-                    &frame.payload[span[0]..span[1]],
-                    interface,
-                    false,
-                )
+                .segment(frame, tcp, &frame.payload[span[0]..span[1]], interface)
                 .await?;
-            if let Some((_, tcp, payload)) = hosts.iter().find(|(range, _, _)| range.end == span[1])
-            {
-                sender
-                    .segment(frame, tcp.clone(), payload, interface, true)
-                    .await?;
-            }
         }
         debug!("TCP data segmented");
         Ok(Verdict::Drop)
@@ -1127,12 +796,8 @@ impl Sender {
         tcp: TcpHeader,
         payload: &[u8],
         interface: u32,
-        corrupt: bool,
     ) -> Result<()> {
-        let mut data = frame.encode(TransportHeader::Tcp(tcp), payload)?;
-        if corrupt {
-            data[frame.ip.header_len() + 16] ^= 1;
-        }
+        let data = frame.encode(TransportHeader::Tcp(tcp), payload)?;
         self.send(&data, frame.destination(interface)).await
     }
 
@@ -1274,18 +939,4 @@ fn authenticated(tcp: &TcpHeader) -> bool {
         }
     }
     false
-}
-
-fn mss(tcp: &TcpHeader, ip: &IpHeaders) -> usize {
-    tcp.options_iterator()
-        .find_map(|option| match option {
-            Ok(TcpOptionElement::MaximumSegmentSize(value)) if value != 0 => {
-                Some(usize::from(value))
-            }
-            _ => None,
-        })
-        .unwrap_or(match ip {
-            IpHeaders::Ipv4(_, _) => 536,
-            IpHeaders::Ipv6(_, _) => 1220,
-        })
 }

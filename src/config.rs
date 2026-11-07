@@ -115,7 +115,6 @@ pub struct Packet {
     pub tls: bool,
     pub mmtls: bool,
     pub quic: bool,
-    pub spoof: bool,
 }
 
 impl Default for Packet {
@@ -126,7 +125,6 @@ impl Default for Packet {
             tls: true,
             mmtls: true,
             quic: true,
-            spoof: true,
         }
     }
 }
