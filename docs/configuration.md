@@ -122,6 +122,8 @@ The routing commands in the README use mark `0x1` and table `100` to deliver tra
 
 The `freedomharbor_headers` table adjusts TTL/Hop Limit, IPv4 identification and IPv6 flow labels on forwarded traffic.
 
+The `freedomharbor_services` table sends DNS and NTP requests from the LAN to the gateway itself, so the gateway's resolver and time server must listen on the LAN interface. Disable it the same way as `freedomharbor_headers`.
+
 Disable IP header normalization at runtime:
 
 ```sh

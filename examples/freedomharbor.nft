@@ -15,6 +15,8 @@ table inet freedomharbor {
         type filter hook prerouting priority mangle; policy accept;
 
         iifname $lan meta l4proto tcp socket transparent 1 meta mark set $intercept accept
+        # DNS is answered by the gateway.
+        iifname $lan tcp dport 53 accept
         iifname $lan meta l4proto tcp fib daddr oifname $wan meta nfproto ipv4 tproxy ip to 127.0.0.1:$port meta mark set $intercept accept
         iifname $lan meta l4proto tcp fib daddr oifname $wan meta nfproto ipv6 tproxy ip6 to [::1]:$port meta mark set $intercept accept
     }
@@ -64,5 +66,14 @@ table inet freedomharbor_headers {
         ip protocol != ah ip frag-off & 0x7fff == 0x4000 ip id set 0
         # The IPv6 write validator accepts the complete first word.
         meta nfproto ipv6 @nh,0,32 set (@nh,0,32 & 0xfff00000) | (ct id & 0x000fffff)
+    }
+}
+
+table inet freedomharbor_services {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+
+        iifname $lan fib daddr type != local meta l4proto { tcp, udp } th dport 53 redirect
+        iifname $lan fib daddr type != local udp dport 123 redirect
     }
 }
