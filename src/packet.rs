@@ -39,7 +39,6 @@ struct Flow {
     layouts: Vec<Layout>,
     server: Option<ServerHello>,
     mark: u32,
-    acknowledged: Option<u64>,
 }
 
 struct Hello {
@@ -375,19 +374,18 @@ fn process(
             }
             if packet.reply
                 && tcp.ack
+                && flow.request.is_some()
+                && flow.server.is_none()
+                && flow.hello.is_none()
                 && let Some((sequence, reference)) = flow.position
             {
                 let distance = i64::from(tcp.acknowledgment_number.wrapping_sub(sequence) as i32);
                 if let Some(position) = reference.checked_add_signed(distance)
                     && position <= reference
                 {
-                    flow.acknowledged =
-                        Some(flow.acknowledged.map_or(position, |old| old.max(position)));
-                    if flow.request.is_some() && flow.server.is_none() && flow.hello.is_none() {
-                        flow.layouts.retain(|layout| layout.range.end > position);
-                        if flow.mark & STATE == HANDSHAKE && flow.layouts.is_empty() {
-                            flow.mark &= !STATE;
-                        }
+                    flow.layouts.retain(|layout| layout.range.end > position);
+                    if flow.mark & STATE == HANDSHAKE && flow.layouts.is_empty() {
+                        flow.mark &= !STATE;
                     }
                 }
             }
@@ -399,7 +397,6 @@ fn process(
                     flow.position = Some((tcp.sequence_number.wrapping_add(1), 0));
                     flow.layouts.clear();
                     flow.mark = tcp.sequence_number.wrapping_add(1) & SEQUENCE;
-                    flow.acknowledged = None;
                 }
                 return Ok(Action::Accept);
             }
