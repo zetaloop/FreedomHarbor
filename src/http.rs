@@ -165,14 +165,16 @@ impl Http {
         let service = service_fn(move |request: Request<Incoming>| {
             let clients = clients.get_or_init(|| {
                 let mut builder = Client::builder(TokioExecutor::new());
-                builder.set_host(false).http1_preserve_header_case(true);
+                builder.http1_preserve_header_case(true);
                 let secure = self.https.as_ref().map(|https| {
                     [false, true].map(|http2| {
                         let connector = https.connector(destination, http2);
                         (builder.build(connector.clone()), connector)
                     })
                 });
-                builder.http2_only(request.version() == Version::HTTP_2);
+                builder
+                    .set_host(false)
+                    .http2_only(request.version() == Version::HTTP_2);
                 let plain = [false, true].map(|proxied| {
                     builder.build(Connector {
                         destination,
