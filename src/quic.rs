@@ -20,11 +20,6 @@ pub struct State {
     initial: HashMap<Vec<u8>, Initial>,
 }
 
-pub enum Action {
-    Replace(Vec<u8>),
-    Fragment,
-}
-
 struct Initial {
     version: Version,
     destination: Vec<u8>,
@@ -66,52 +61,35 @@ struct Header<'a> {
 }
 
 impl State {
-    pub fn rewrite(&mut self, data: &[u8]) -> Option<Action> {
+    pub fn rewrite(&mut self, data: &[u8]) -> Option<Vec<u8>> {
         let mut packets = Vec::new();
         let mut finished = Vec::new();
         let mut remaining = data;
         while let Some(header) = header(remaining) {
             let packet = &remaining[..header.length];
-            let decoded = if header.initial {
-                self.initial(packet, &header)
-            } else {
-                None
-            };
-            packets.push((packet, decoded));
+            if header.initial
+                && let Some(decoded) = self.initial(packet, &header)
+            {
+                let start = data.len() - remaining.len();
+                packets.push((start..start + header.length, decoded));
+            }
             if header.handshake {
                 finished.push(header.source);
             }
             remaining = &remaining[header.length..];
         }
-        let mut output = Vec::with_capacity(data.len());
-        let mut changed = false;
-        let mut fragment = false;
-        for (original, decoded) in packets {
-            let modified = decoded.and_then(|packet| {
-                let state = self.initial.get(&packet.source)?;
-                packet.reframe(&state.crypto.cuts)
-            });
-            match modified {
-                Some(Action::Replace(data)) => {
-                    output.extend_from_slice(&data);
-                    changed = true;
-                }
-                Some(Action::Fragment) => {
-                    fragment = true;
-                    break;
-                }
-                None => output.extend_from_slice(original),
+        let mut output = None;
+        for (range, packet) in packets {
+            if let Some(state) = self.initial.get(&packet.source)
+                && let Some(replacement) = packet.reframe(&state.crypto.cuts)
+            {
+                output.get_or_insert_with(|| data.to_vec())[range].copy_from_slice(&replacement);
             }
         }
-        output.extend_from_slice(remaining);
         for source in finished {
             self.initial.remove(source);
         }
-        if fragment {
-            Some(Action::Fragment)
-        } else {
-            changed.then_some(Action::Replace(output))
-        }
+        output
     }
 
     fn initial(&mut self, data: &[u8], header: &Header<'_>) -> Option<Packet> {
@@ -206,7 +184,7 @@ impl Initial {
 }
 
 impl Packet {
-    fn reframe(mut self, cuts: &[Range<u64>]) -> Option<Action> {
+    fn reframe(mut self, cuts: &[Range<u64>]) -> Option<Vec<u8>> {
         if cuts.is_empty() {
             return None;
         }
@@ -252,7 +230,7 @@ impl Packet {
             output.extend_from_slice(&frame(offset, data));
         }
         if output.len() > self.payload.len() {
-            return Some(Action::Fragment);
+            return None;
         }
         output.resize(self.payload.len(), 0);
         if output == self.payload {
@@ -274,7 +252,7 @@ impl Packet {
             .ok()?;
         self.header.extend_from_slice(&output);
         debug!("QUIC Initial reframed");
-        Some(Action::Replace(self.header))
+        Some(self.header)
     }
 }
 

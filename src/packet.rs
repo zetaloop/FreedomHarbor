@@ -3,14 +3,10 @@ use std::{
     future::pending,
     net::{IpAddr, SocketAddr},
     ops::Range,
-    sync::atomic::{AtomicU32, Ordering},
 };
 
 use anyhow::{Context, Result, ensure};
-use etherparse::{
-    IpFragOffset, IpHeaders, IpNumber, Ipv6FragmentHeader, TcpHeader, TransportHeader, UdpSlice,
-    checksum::Sum16BitWords,
-};
+use etherparse::{IpHeaders, IpNumber, TcpHeader, TransportHeader, UdpSlice};
 use socket2::{Domain, Protocol as SocketProtocol, Socket, Type};
 use tokio::{
     io::{Interest, unix::AsyncFd},
@@ -28,7 +24,6 @@ use crate::{
 };
 
 const GENERATED: u32 = 0x40000000;
-const DISCARD: u32 = 0x08000000;
 const HANDSHAKE: u32 = 0x10000000;
 const ESTABLISHED: u32 = 0x20000000;
 const SEQUENCE: u32 = 0x80000000;
@@ -87,14 +82,12 @@ struct Frame<'a> {
 struct Sender {
     ipv4: AsyncFd<Socket>,
     ipv6: AsyncFd<Socket>,
-    identification: AtomicU32,
 }
 
 enum Action {
     Accept,
     Split { layout: Layout, offset: u64 },
     Replace(Vec<u8>),
-    Fragment(Vec<Vec<u8>>, SocketAddr),
 }
 
 impl Request {
@@ -321,7 +314,7 @@ pub async fn run(config: Option<&Packet>) -> Result<()> {
                     None
                 };
                 let action = frame.as_ref().map_or(Ok(Action::Accept), |frame| {
-                    process(config, &sender, flow, &packet, frame)
+                    process(config, flow, &packet, frame)
                 });
                 let action = match action {
                     Ok(action) => action,
@@ -356,17 +349,6 @@ pub async fn run(config: Option<&Packet>) -> Result<()> {
                     Action::Replace(data) => {
                         queue.verdict(&packet, Verdict::Accept, Some(&data)).await?;
                     }
-                    Action::Fragment(fragments, destination) => {
-                        // Repeating the hook confirms conntrack before the original is discarded.
-                        packet.mark |= DISCARD;
-                        queue.verdict(&packet, Verdict::Repeat, None).await?;
-                        for fragment in fragments {
-                            if let Err(error) = sender.send(&fragment, destination).await {
-                                warn!(?error, "fragment transmission failed");
-                                break;
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -375,26 +357,16 @@ pub async fn run(config: Option<&Packet>) -> Result<()> {
 
 fn process(
     config: &Packet,
-    sender: &Sender,
     flow: &mut Flow,
     packet: &netfilter::Packet,
     frame: &Frame<'_>,
 ) -> Result<Action> {
     match &frame.transport {
         TransportHeader::Udp(_) if config.quic && !packet.reply => {
-            match flow.quic.rewrite(frame.payload) {
-                Some(quic::Action::Replace(payload)) => {
-                    return Ok(Action::Replace(
-                        frame.encode(frame.transport.clone(), &payload)?,
-                    ));
-                }
-                Some(quic::Action::Fragment) => {
-                    return Ok(Action::Fragment(
-                        sender.fragment(frame, packet.checksum_ready)?,
-                        frame.destination(packet.output),
-                    ));
-                }
-                None => {}
+            if let Some(payload) = flow.quic.rewrite(frame.payload) {
+                return Ok(Action::Replace(
+                    frame.encode(frame.transport.clone(), &payload)?,
+                ));
             }
         }
         TransportHeader::Tcp(tcp) => {
@@ -756,13 +728,6 @@ impl Layout {
 
 impl Sender {
     fn new() -> Result<Self> {
-        let mut seed = [0; 4];
-        rustls::crypto::aws_lc_rs::default_provider()
-            .secure_random
-            .fill(&mut seed)
-            .map_err(|error| {
-                anyhow::anyhow!("packet identification initialization failed: {error:?}")
-            })?;
         let sockets: Result<Vec<_>> = [Domain::IPV4, Domain::IPV6]
             .into_iter()
             .map(|domain| {
@@ -786,7 +751,6 @@ impl Sender {
         Ok(Self {
             ipv4: sockets.next().expect("IPv4 socket"),
             ipv6: sockets.next().expect("IPv6 socket"),
-            identification: AtomicU32::new(u32::from_be_bytes(seed)),
         })
     }
 
@@ -799,108 +763,6 @@ impl Sender {
     ) -> Result<()> {
         let data = frame.encode(TransportHeader::Tcp(tcp), payload)?;
         self.send(&data, frame.destination(interface)).await
-    }
-
-    fn fragment(&self, frame: &Frame<'_>, checksum_ready: bool) -> Result<Vec<Vec<u8>>> {
-        let mut transport = frame.transport.clone();
-        let mut payload = Vec::with_capacity(transport.header_len() + frame.payload.len());
-        transport.write(&mut payload)?;
-        payload.extend_from_slice(frame.payload);
-        if !checksum_ready {
-            // The partial checksum already includes the pseudo-header sum.
-            let checksum = Sum16BitWords::new()
-                .add_slice(&payload)
-                .to_ones_complement_with_no_zero()
-                .to_be();
-            match &mut transport {
-                TransportHeader::Tcp(header) => header.checksum = checksum,
-                TransportHeader::Udp(header) => header.checksum = checksum,
-                _ => unreachable!("transport header"),
-            }
-            transport.write(&mut &mut payload[..])?;
-        }
-        let mut ip = frame.ip.clone();
-        let mut data = Vec::new();
-        let mut cut = frame.transport.header_len().div_ceil(8) * 8;
-        let mut identification = self.identification.fetch_add(1, Ordering::Relaxed);
-        match &mut ip {
-            IpHeaders::Ipv4(header, _) => {
-                if identification as u16 == 0 {
-                    identification = self.identification.fetch_add(1, Ordering::Relaxed);
-                }
-                header.identification = identification as u16;
-                header.dont_fragment = false;
-            }
-            IpHeaders::Ipv6(header, extensions) => {
-                let options = if let Some(routing) = &mut extensions.routing {
-                    routing.final_destination_options.take()
-                } else {
-                    extensions.destination_options.take()
-                };
-                let next = if let Some(options) = options {
-                    cut += options.header_len();
-                    options.write(&mut data)?;
-                    IpNumber::IPV6_DESTINATION_OPTIONS
-                } else {
-                    frame.ip.next_header()?
-                };
-                extensions.fragment = Some(Ipv6FragmentHeader::new(
-                    next,
-                    IpFragOffset::ZERO,
-                    true,
-                    identification,
-                ));
-                header.next_header = extensions.set_next_headers(next);
-            }
-        }
-        data.extend_from_slice(&payload);
-        ensure!(cut < data.len(), "packet has no fragmentable payload");
-        let mut fragments = Vec::new();
-        for range in [0..cut, cut..data.len()] {
-            let mut ip = ip.clone();
-            let offset = IpFragOffset::try_from((range.start / 8) as u16)?;
-            match &mut ip {
-                IpHeaders::Ipv4(header, _) => {
-                    header.fragment_offset = offset;
-                    header.more_fragments = range.end < data.len();
-                    if range.start != 0 {
-                        let mut options = header.options.as_slice();
-                        let mut copied = Vec::new();
-                        while let Some(&kind) = options.first() {
-                            match kind {
-                                0 => break,
-                                1 => options = &options[1..],
-                                _ => {
-                                    ensure!(options.len() >= 2, "incomplete IPv4 option");
-                                    let length = usize::from(options[1]);
-                                    ensure!(
-                                        length >= 2 && length <= options.len(),
-                                        "invalid IPv4 option"
-                                    );
-                                    if kind & 0x80 != 0 {
-                                        copied.extend_from_slice(&options[..length]);
-                                    }
-                                    options = &options[length..];
-                                }
-                            }
-                        }
-                        copied.resize(copied.len().div_ceil(4) * 4, 0);
-                        header.options = copied.as_slice().try_into()?;
-                    }
-                }
-                IpHeaders::Ipv6(_, extensions) => {
-                    let fragment = extensions.fragment.as_mut().expect("fragment header");
-                    fragment.fragment_offset = offset;
-                    fragment.more_fragments = range.end < data.len();
-                }
-            }
-            ip.set_payload_len(range.len())?;
-            let mut fragment = Vec::with_capacity(ip.header_len() + range.len());
-            ip.write(&mut fragment)?;
-            fragment.extend_from_slice(&data[range]);
-            fragments.push(fragment);
-        }
-        Ok(fragments)
     }
 
     async fn send(&self, data: &[u8], destination: SocketAddr) -> Result<()> {

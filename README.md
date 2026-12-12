@@ -4,7 +4,7 @@ FreedomHarbor is a DPI evasion and traffic normalization tool for Linux gateways
 
 - HTTP and IP header normalization, HTTP-to-HTTPS forwarding, and content filtering with sample capture.
 - TLS ClientHello record splitting and TCP segmentation.
-- QUIC v1/v2 Initial frame reordering and IP fragmentation.
+- QUIC v1/v2 Initial frame reordering.
 - MMTLS recognition over HTTP and raw TCP, with TCP segmentation at record headers.
 
 ## Installation

@@ -26,13 +26,11 @@ const CT_DESTROY: u16 = 0x102;
 
 const PACKET_HEADER: u16 = 1;
 const VERDICT_HEADER: u16 = 2;
-const MARK: u16 = 3;
 const OUTPUT: u16 = 6;
 const PAYLOAD: u16 = 10;
 const CONNECTION: u16 = 11;
 const CONNECTION_INFO: u16 = 12;
 const CAPTURE_LENGTH: u16 = 13;
-const SKB_INFO: u16 = 14;
 const CONNECTION_TUPLE: u16 = 1;
 const CONNECTION_ID: u16 = 12;
 const CONNECTION_ZONE: u16 = 18;
@@ -40,7 +38,6 @@ const CONNECTION_MARK: u16 = 8;
 const CONNECTION_MASK: u16 = 21;
 const FAIL_OPEN: u32 = 1;
 const CONNTRACK: u32 = 2;
-const CHECKSUM_NOT_READY: u32 = 1;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Connection {
@@ -52,7 +49,6 @@ pub struct Connection {
 
 pub struct Packet {
     pub id: u32,
-    pub mark: u32,
     pub output: u32,
     pub connection: Option<Connection>,
     pub connection_mark: u32,
@@ -60,7 +56,6 @@ pub struct Packet {
     pub reply: bool,
     pub data: Nlattr<u16, Buffer>,
     pub complete: bool,
-    pub checksum_ready: bool,
 }
 
 pub enum Event {
@@ -72,7 +67,6 @@ pub enum Event {
 pub enum Verdict {
     Drop = 0,
     Accept = 1,
-    Repeat = 4,
 }
 
 pub struct Queue {
@@ -164,15 +158,11 @@ impl Queue {
                 let tracking = bytes(&attributes, CONNECTION).map(parse).transpose()?;
                 self.events.push_back(Event::Packet(Packet {
                     id,
-                    mark: integer(&attributes, MARK).unwrap_or_default(),
                     output: integer(&attributes, OUTPUT).unwrap_or_default(),
                     reply: matches!(integer(&attributes, CONNECTION_INFO), Some(3 | 4)),
                     complete: integer(&attributes, CAPTURE_LENGTH).is_none_or(|length| {
                         length as usize == attributes.as_ref()[index].nla_payload().len()
                     }),
-                    checksum_ready: integer(&attributes, SKB_INFO).unwrap_or_default()
-                        & CHECKSUM_NOT_READY
-                        == 0,
                     connection: tracking
                         .as_ref()
                         .and_then(|attributes| connection(payload[0], attributes)),
@@ -197,7 +187,6 @@ impl Queue {
         let mut verdict = (verdict as u32).to_be_bytes().to_vec();
         verdict.extend_from_slice(&packet.id.to_be_bytes());
         attribute(&mut payload, VERDICT_HEADER, &verdict)?;
-        attribute(&mut payload, MARK, &packet.mark.to_be_bytes())?;
         if let Some((mark, mask)) = packet.update {
             let mut tracking = Vec::new();
             attribute(&mut tracking, CONNECTION_MARK, &mark.to_be_bytes())?;
