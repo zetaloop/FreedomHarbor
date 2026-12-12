@@ -54,7 +54,7 @@ type SecureClient = Client<https::Connector, Body>;
 
 pub struct Http {
     pub enabled: bool,
-    https: Option<https::Https>,
+    pub https: Option<https::Https>,
     probe: Option<Probe>,
     user_agent: Option<HeaderValue>,
 }

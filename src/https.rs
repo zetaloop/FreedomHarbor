@@ -23,7 +23,7 @@ type Connection = MaybeHttpsStream<TokioIo<TcpStream>>;
 
 pub struct Https {
     tls: rustls::ClientConfig,
-    timeout: Duration,
+    pub timeout: Duration,
     cache: Cache<Key, bool>,
 }
 

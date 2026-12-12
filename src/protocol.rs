@@ -51,6 +51,19 @@ impl Probe {
         )
     }
 
+    pub fn could_be_http(&self) -> bool {
+        matches!(
+            self,
+            Self::Start { http: true, .. }
+                | Self::Space
+                | Self::Method(_)
+                | Self::Target(_)
+                | Self::Scheme
+                | Self::Resource
+                | Self::Version(_)
+        )
+    }
+
     pub fn feed(&mut self, data: &[u8]) -> Option<Protocol> {
         for &byte in data {
             *self = match *self {

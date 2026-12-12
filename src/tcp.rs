@@ -129,7 +129,7 @@ async fn forward(
 ) -> Result<()> {
     configure(&client)?;
     let mut connecting: Connecting = Box::pin(connect(destination));
-    let mut upstream = None;
+    let mut upstream: Option<io::Result<TcpStream>> = None;
     let mut request = Prefix::default();
     let mut response = Prefix::default();
     let mut probe = Probe::new(http.enabled, tls);
@@ -142,11 +142,25 @@ async fn forward(
     let mut buffer = [0; 8192];
 
     while decision.is_none() {
+        let failed = matches!(upstream, Some(Err(_)));
+        if failed && !probe.could_be_http() {
+            break;
+        }
+        let stream = upstream.as_ref().and_then(|result| result.as_ref().ok());
         let forwarding = released && !probe.candidate();
         tokio::select! {
             result = &mut connecting, if upstream.is_none() => {
-                upstream = Some(result.context("connect upstream")?);
-                debug!(%destination, "connected");
+                if result.is_err() {
+                    let Some(https) = &http.https else {
+                        upstream = Some(result);
+                        break;
+                    };
+                    deadline = Some(Instant::now() + https.timeout);
+                    released = false;
+                } else {
+                    debug!(%destination, "connected");
+                }
+                upstream = Some(result);
             }
             state = ready(
                 Some(&client),
@@ -179,12 +193,12 @@ async fn forward(
                 }
             }
             state = ready(
-                upstream.as_ref(),
+                stream,
                 !forwarding || response.sent == response.data.len(),
                 forwarding && request.sent < request.data.len(),
             ) => {
                 let state = state.context("poll upstream")?;
-                let stream = upstream.as_ref().expect("upstream ready");
+                let stream = stream.expect("upstream ready");
                 if state.is_readable() {
                     match stream.try_read(&mut buffer) {
                         Ok(0) => {
@@ -218,7 +232,12 @@ async fn forward(
                     Some(deadline) => sleep_until(deadline).await,
                     None => pending().await,
                 }
-            }, if !released && !probe.candidate() => released = true,
+            }, if !released && (failed || !probe.candidate()) => {
+                if failed {
+                    break;
+                }
+                released = true;
+            },
         }
         if decision == Some(Protocol::Tls) {
             match Records::parse(&request.data) {
@@ -248,9 +267,10 @@ async fn forward(
 
     if decision != Some(Protocol::Http) {
         let mut upstream = match upstream {
-            Some(stream) => stream,
-            None => connecting.await.context("connect upstream")?,
-        };
+            Some(result) => result,
+            None => connecting.await,
+        }
+        .context("connect upstream")?;
         let sent = request.sent;
         let received = response.sent;
         let (forwarded, returned) = if let Some(protocol) = upgrade {
@@ -283,12 +303,10 @@ async fn forward(
     }
 
     debug!(%destination, "HTTP detected");
-    let initial = if let Some(stream) = upstream {
-        Box::pin(async move { Ok(stream) }) as Connecting
-    } else {
-        connecting
-    };
-    http.serve(client, destination, initial, request, response)
+    if let Some(result) = upstream {
+        connecting = Box::pin(std::future::ready(result));
+    }
+    http.serve(client, destination, connecting, request, response)
         .await
 }
 
