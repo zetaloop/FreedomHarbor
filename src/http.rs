@@ -273,8 +273,8 @@ impl Http {
                             %source,
                             %destination,
                             %method,
-                            %uri,
-                            host = host.as_ref().map(tracing::field::debug),
+                            path = uri.path(),
+                            host = uri.host().or_else(|| host.as_ref()?.to_str().ok()),
                             ?error,
                             "HTTP request failed"
                         );

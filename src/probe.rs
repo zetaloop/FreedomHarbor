@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use http::{
-    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version,
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version,
     header::{CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE},
 };
 use http_body_util::{BodyExt, StreamBody};
@@ -59,7 +59,7 @@ pub struct Hit {
 pub struct Record {
     pub source: SocketAddr,
     pub destination: SocketAddr,
-    pub uri: String,
+    pub uri: Uri,
     pub method: Method,
     pub version: Version,
     pub headers: HeaderMap,
@@ -72,7 +72,7 @@ impl Record {
         Arc::new(Self {
             source,
             destination,
-            uri: request.uri().to_string(),
+            uri: request.uri().clone(),
             method: request.method().clone(),
             version: request.version(),
             headers: request.headers().clone(),
@@ -93,7 +93,7 @@ impl Record {
             rule: rule.into(),
             action,
         });
-        info!(source = %self.source, destination = %self.destination, uri = %self.uri, rule, action, "probe matched");
+        info!(source = %self.source, destination = %self.destination, host = self.uri.host(), path = self.uri.path(), rule, action, "probe matched");
     }
 
     pub fn matched(&self) -> bool {
@@ -105,7 +105,7 @@ impl Record {
             "time": self.time,
             "source": self.source,
             "destination": self.destination,
-            "uri": self.uri,
+            "uri": self.uri.to_string(),
             "hits": *self.hits.lock().expect("record lock poisoned"),
             "complete": complete,
             "error": error,
@@ -149,17 +149,14 @@ impl Probe {
         destination: SocketAddr,
     ) -> Exchange {
         let record = Record::new(request, source, destination);
+        let uri = record.uri.to_string();
         let rules: Vec<_> = self
             .rules
             .iter()
-            .filter(|rule| {
-                rule.scope
-                    .as_ref()
-                    .is_none_or(|scope| scope.is_match(&record.uri))
-            })
+            .filter(|rule| rule.scope.as_ref().is_none_or(|scope| scope.is_match(&uri)))
             .cloned()
             .collect();
-        let blocked = match_url(&record.uri, &rules, &record);
+        let blocked = match_url(&uri, &rules, &record);
         cookies(request.headers_mut(), COOKIE, &rules, &record);
         Exchange {
             record,
@@ -194,7 +191,12 @@ impl Probe {
                 .headers
                 .get(LOCATION)
                 .and_then(|value| value.to_str().ok())
-                .and_then(|location| Url::parse(&record.uri).ok()?.join(location).ok())
+                .and_then(|location| {
+                    Url::parse(&record.uri.to_string())
+                        .ok()?
+                        .join(location)
+                        .ok()
+                })
                 .is_some_and(|location| match_url(location.as_str(), &rules, &record));
         let media = parts
             .headers
@@ -453,7 +455,12 @@ async fn receive(
                     },
                 );
                 if let Err(error) = saved {
-                    warn!(uri = %record.uri, ?error, "failed to write probe sample");
+                    warn!(
+                        host = record.uri.host(),
+                        path = record.uri.path(),
+                        ?error,
+                        "failed to write probe sample"
+                    );
                     *sample = None;
                 }
                 if let Err(error) = written {
@@ -482,6 +489,11 @@ async fn finish(
     if let Some(sample) = sample
         && let Err(error) = sample.finish(trailers.is_some(), trailers, error).await
     {
-        warn!(uri = %record.uri, ?error, "failed to save probe sample");
+        warn!(
+            host = record.uri.host(),
+            path = record.uri.path(),
+            ?error,
+            "failed to save probe sample"
+        );
     }
 }

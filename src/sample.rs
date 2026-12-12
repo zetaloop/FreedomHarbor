@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::{fs::Permissions, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 
 use anyhow::Result;
 use http::HeaderMap;
@@ -31,6 +31,7 @@ impl Sample {
             std::fs::create_dir_all(&directory)?;
             let directory = tempfile::Builder::new()
                 .prefix("event-")
+                .permissions(Permissions::from_mode(0o700))
                 .tempdir_in(directory)?;
             let body = std::fs::File::create(directory.path().join(name))?;
             Ok::<_, std::io::Error>((directory, body))
