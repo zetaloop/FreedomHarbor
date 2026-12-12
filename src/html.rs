@@ -59,14 +59,14 @@ pub fn codings(headers: &HeaderMap) -> Option<Vec<Coding>> {
 
 pub async fn rewrite(
     input: DuplexStream,
-    output: DuplexStream,
+    output: Option<DuplexStream>,
     codings: Vec<Coding>,
     media: mime::Mime,
     rules: &[Arc<Rule>],
     record: &Record,
 ) -> Result<()> {
     let mut reader: Reader = Box::pin(BufReader::new(input));
-    let mut writer: Writer = Box::pin(output);
+    let mut writer = output.map(|stream| Box::pin(stream) as Writer);
     for mut coding in codings.into_iter().rev() {
         if matches!(coding, Coding::Zlib) {
             let mut header = Vec::new();
@@ -96,13 +96,15 @@ pub async fn rewrite(
                 Box::pin(BufReader::new(decoder))
             }
         };
-        writer = match coding {
-            Coding::Gzip => Box::pin(write::GzipEncoder::new(writer)),
-            Coding::Deflate => Box::pin(write::DeflateEncoder::new(writer)),
-            Coding::Zlib => Box::pin(write::ZlibEncoder::new(writer)),
-            Coding::Brotli => Box::pin(write::BrotliEncoder::new(writer)),
-            Coding::Zstd => Box::pin(write::ZstdEncoder::new(writer)),
-        };
+        writer = writer.map(|writer| -> Writer {
+            match coding {
+                Coding::Gzip => Box::pin(write::GzipEncoder::new(writer)),
+                Coding::Deflate => Box::pin(write::DeflateEncoder::new(writer)),
+                Coding::Zlib => Box::pin(write::ZlibEncoder::new(writer)),
+                Coding::Brotli => Box::pin(write::BrotliEncoder::new(writer)),
+                Coding::Zstd => Box::pin(write::ZstdEncoder::new(writer)),
+            }
+        });
     }
     let mut settings = Settings::new_send()
         .with_encoding(encoding(&media).context("unsupported HTML charset")?)
@@ -144,12 +146,14 @@ pub async fn rewrite(
                 Ok(())
             }));
     }
-    let pending = Mutex::new(Vec::new());
+    let pending = writer.as_ref().map(|_| Mutex::new(Vec::new()));
     let mut rewriter = HtmlRewriter::new(settings, |bytes: &[u8]| {
-        pending
-            .lock()
-            .expect("HTML output lock poisoned")
-            .extend_from_slice(bytes);
+        if let Some(pending) = &pending {
+            pending
+                .lock()
+                .expect("HTML output lock poisoned")
+                .extend_from_slice(bytes);
+        }
     });
     let mut input = [0; 8192];
     let mut output = Vec::new();
@@ -159,11 +163,15 @@ pub async fn rewrite(
             break;
         }
         rewriter.write(&input[..count])?;
-        flush(&pending, &mut output, &mut writer).await?;
+        if let (Some(pending), Some(writer)) = (&pending, &mut writer) {
+            flush(pending, &mut output, writer).await?;
+        }
     }
     rewriter.end()?;
-    flush(&pending, &mut output, &mut writer).await?;
-    writer.shutdown().await?;
+    if let (Some(pending), Some(writer)) = (&pending, &mut writer) {
+        flush(pending, &mut output, writer).await?;
+        writer.shutdown().await?;
+    }
     Ok(())
 }
 

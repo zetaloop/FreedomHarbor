@@ -173,7 +173,7 @@ impl Probe {
         let record = Arc::clone(&exchange.record);
         tokio::spawn(async move {
             let mut sample = Self::sample(directory, &record, None).await;
-            let result = receive(body, None, &mut sample, &record).await;
+            let result = receive(body, None, None, &mut sample, &record).await;
             let error = result.as_ref().err().map(ToString::to_string);
             finish(sample, &record, result.ok(), error).await;
         });
@@ -202,19 +202,20 @@ impl Probe {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<mime::Mime>().ok())
             .filter(|media| media.essence_str() == "text/html" && html::encoding(media).is_some());
-        let filtering = media.is_some()
+        let inspect = media.is_some()
             && !redirect
             && !body.is_end_stream()
             && !parts.headers.contains_key(CONTENT_RANGE)
             && rules
                 .iter()
                 .any(|rule| !rule.elements.is_empty() || !rule.scripts.is_empty());
-        let codings = if filtering {
+        let codings = if inspect {
             html::codings(&parts.headers)
         } else {
             None
         };
-        let filtering = codings.is_some();
+        let filtering =
+            codings.is_some() && !no_transform(&record.headers) && !no_transform(&parts.headers);
 
         if !record.matched() && codings.is_none() {
             return Response::from_parts(parts, body.map_err(anyhow::Error::from).boxed_unsync());
@@ -223,13 +224,13 @@ impl Probe {
         if redirect {
             tokio::spawn(async move {
                 let mut sample = Self::sample(directory, &record, original).await;
-                let result = receive(body, None, &mut sample, &record).await;
+                let result = receive(body, None, None, &mut sample, &record).await;
                 let error = result.as_ref().err().map(ToString::to_string);
                 finish(sample, &record, result.ok(), error).await;
             });
             return blocked();
         }
-        if codings.is_some() {
+        if filtering {
             for name in [
                 "content-length",
                 "etag",
@@ -248,10 +249,15 @@ impl Probe {
         let (send, completion) = oneshot::channel();
         tokio::spawn(async move {
             let mut sample = Self::sample(directory, &record, original).await;
-            let incoming = receive(body, Some(input), &mut sample, &record);
+            let (delivery, inspection, writer) = if filtering {
+                (input, None, Some(writer))
+            } else {
+                (writer, codings.as_ref().map(|_| input), None)
+            };
+            let incoming = receive(body, Some(delivery), inspection, &mut sample, &record);
             let outgoing = async {
                 if let Some(codings) = codings {
-                    html::rewrite(
+                    let result = html::rewrite(
                         reader,
                         writer,
                         codings,
@@ -259,14 +265,14 @@ impl Probe {
                         &rules,
                         &record,
                     )
-                    .await
-                } else {
-                    let mut reader = reader;
-                    let mut writer = writer;
-                    tokio::io::copy(&mut reader, &mut writer).await?;
-                    writer.shutdown().await?;
-                    Ok(())
+                    .await;
+                    if filtering {
+                        result?;
+                    } else if let Err(error) = result {
+                        warn!(?error, "failed to inspect HTML");
+                    }
                 }
+                Ok::<_, anyhow::Error>(())
             };
             let (incoming, outgoing) = tokio::join!(incoming, outgoing);
             let trailers = sample
@@ -334,6 +340,26 @@ fn blocked() -> Response<ResponseBody> {
     response
 }
 
+fn no_transform(headers: &HeaderMap) -> bool {
+    headers.get_all(CACHE_CONTROL).iter().any(|value| {
+        let mut quoted = false;
+        let mut escaped = false;
+        value
+            .as_bytes()
+            .split(|&byte| {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'"' {
+                    quoted = !quoted;
+                } else if quoted && byte == b'\\' {
+                    escaped = true;
+                }
+                !quoted && byte == b','
+            })
+            .any(|directive| directive.trim_ascii().eq_ignore_ascii_case(b"no-transform"))
+    })
+}
+
 fn match_url(uri: &str, rules: &[Arc<Rule>], record: &Record) -> bool {
     let mut matched = false;
     for rule in rules {
@@ -397,6 +423,7 @@ fn cookies(headers: &mut HeaderMap, header: HeaderName, rules: &[Arc<Rule>], rec
 async fn receive(
     mut body: Incoming,
     mut output: Option<DuplexStream>,
+    mut inspection: Option<DuplexStream>,
     sample: &mut Option<Sample>,
     record: &Record,
 ) -> Result<HeaderMap> {
@@ -404,7 +431,7 @@ async fn receive(
     while let Some(frame) = body.frame().await {
         match frame?.into_data() {
             Ok(data) => {
-                let (written, saved) = tokio::join!(
+                let (written, saved, ()) = tokio::join!(
                     async {
                         match output.as_mut() {
                             Some(writer) => writer.write_all(&data).await,
@@ -415,6 +442,13 @@ async fn receive(
                         match sample.as_mut() {
                             Some(capture) => capture.write(&data).await,
                             None => Ok(()),
+                        }
+                    },
+                    async {
+                        if let Some(writer) = inspection.as_mut()
+                            && writer.write_all(&data).await.is_err()
+                        {
+                            inspection = None;
                         }
                     },
                 );
