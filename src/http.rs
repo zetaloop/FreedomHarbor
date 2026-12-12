@@ -21,11 +21,12 @@ use http::{
 use http_body_util::BodyExt;
 use hyper::{
     body::{Bytes, Incoming},
+    client::conn::{http1, http2},
     service::service_fn,
     upgrade,
 };
 use hyper_util::{
-    client::legacy::Client,
+    client::legacy::{Client, connect::Connection},
     rt::{TokioExecutor, TokioIo},
     server::conn::auto,
 };
@@ -98,6 +99,75 @@ struct Clients {
     initial: Initial,
     plain: [PlainClient; 2],
     secure: Option<[(SecureClient, https::Connector); 2]>,
+    trailers: tokio::sync::Mutex<Option<(Authority, Sender)>>,
+}
+
+enum Sender {
+    Http1(http1::SendRequest<Body>),
+    Http2(http2::SendRequest<Body>),
+}
+
+impl Clients {
+    // Connection: TE is required on HTTP/1.1, but would strip TE on HTTP/2.
+    async fn trailers(
+        &self,
+        mut connector: https::Connector,
+        mut request: Request<Body>,
+    ) -> Result<Option<Response<Incoming>>> {
+        let authority = request.uri().authority().expect("HTTPS authority").clone();
+        let mut cached = self.trailers.lock().await;
+        if !cached.as_ref().is_some_and(|(host, sender)| {
+            host == &authority
+                && match sender {
+                    Sender::Http1(tx) => tx.is_ready(),
+                    Sender::Http2(tx) => !tx.is_closed(),
+                }
+        }) {
+            let Ok(stream) = connector.call(request.uri().clone()).await else {
+                return Ok(None);
+            };
+            let sender = if stream.connected().is_negotiated_h2() {
+                let (tx, connection) = http2::handshake(TokioExecutor::new(), stream).await?;
+                tokio::spawn(connection);
+                Sender::Http2(tx)
+            } else {
+                let (tx, connection) = http1::Builder::new()
+                    .preserve_header_case(true)
+                    .handshake(stream)
+                    .await?;
+                tokio::spawn(connection);
+                Sender::Http1(tx)
+            };
+            *cached = Some((authority, sender));
+        }
+        let (host, sender) = cached.as_mut().expect("negotiated connection");
+        let response = match sender {
+            Sender::Http1(tx) => {
+                request.headers_mut().insert(HOST, host.as_str().parse()?);
+                request
+                    .headers_mut()
+                    .insert(CONNECTION, HeaderValue::from_static("TE"));
+                *request.uri_mut() = request
+                    .uri()
+                    .path_and_query()
+                    .cloned()
+                    .context("missing HTTP request target")?
+                    .into();
+                tx.ready().await?;
+                let response = tx.send_request(request);
+                drop(cached);
+                response.await?
+            }
+            Sender::Http2(tx) => {
+                *request.version_mut() = Version::HTTP_2;
+                let mut tx = tx.clone();
+                drop(cached);
+                tx.ready().await?;
+                tx.send_request(request).await?
+            }
+        };
+        Ok(Some(response))
+    }
 }
 
 impl Http {
@@ -186,6 +256,7 @@ impl Http {
                     initial: Arc::clone(&initial),
                     plain,
                     secure,
+                    trailers: Default::default(),
                 })
             });
             let clients = Arc::clone(clients);
@@ -287,6 +358,11 @@ impl Http {
             && request.uri().scheme() == Some(&Scheme::HTTP)
             && request.body().protocol().await? == Protocol::Mmtls;
         let send = async |mut request: Request<Body>| {
+            if request.version() == Version::HTTP_11 && request.headers().contains_key(TE) {
+                request
+                    .headers_mut()
+                    .append(CONNECTION, HeaderValue::from_static("TE"));
+            }
             if let Some(user_agent) = &self.user_agent {
                 normalize(request.headers_mut(), user_agent);
             }
@@ -337,8 +413,22 @@ impl Http {
                 if !extended {
                     *encrypted.version_mut() = Version::HTTP_11;
                 }
-                match secure.request(encrypted).await {
-                    Ok(response) => {
+                let response = if !connect && http2 && encrypted.headers().contains_key(TE) {
+                    clients.trailers(connector.clone(), encrypted).await?
+                } else {
+                    if !http2 && encrypted.headers().contains_key(TE) {
+                        encrypted
+                            .headers_mut()
+                            .append(CONNECTION, HeaderValue::from_static("TE"));
+                    }
+                    match secure.request(encrypted).await {
+                        Ok(response) => Some(response),
+                        Err(error) if error.is_connect() => None,
+                        Err(error) => return Err(error.into()),
+                    }
+                };
+                match response {
+                    Some(response) => {
                         clients
                             .initial
                             .lock()
@@ -347,11 +437,10 @@ impl Http {
                         debug!(%host, "using HTTPS upstream");
                         (response, true)
                     }
-                    Err(error) if error.is_connect() => {
-                        debug!(%host, ?error, "using HTTP upstream");
+                    None => {
+                        debug!(%host, "using HTTP upstream");
                         (send(request).await?, false)
                     }
-                    Err(error) => return Err(error.into()),
                 }
             }
         } else {
