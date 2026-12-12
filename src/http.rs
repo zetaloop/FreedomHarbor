@@ -171,6 +171,9 @@ impl Clients {
 }
 
 impl Http {
+    // The classifier and Hyper must be able to replay the same HTTP/1 request head.
+    pub const HEAD_BUFFER: usize = 408 * 1024;
+
     pub fn new(config: &config::Http) -> Result<Self> {
         Ok(Self {
             enabled: config.enabled,
@@ -289,6 +292,7 @@ impl Http {
         let mut server = auto::Builder::new(TokioExecutor::new());
         server
             .http1()
+            .max_buf_size(Self::HEAD_BUFFER)
             .half_close(true)
             .preserve_header_case(preserve_case)
             .header_read_timeout(None);

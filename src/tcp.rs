@@ -146,6 +146,16 @@ async fn forward(
         if failed && !probe.could_be_http() {
             break;
         }
+        let limit = if matches!(probe, Probe::Done(Protocol::Tls)) {
+            usize::MAX
+        } else {
+            Http::HEAD_BUFFER
+        };
+        if request.data.len().max(response.data.len()) >= limit {
+            break;
+        }
+        let read = buffer.len().min(limit - request.data.len());
+        let receive = buffer.len().min(limit - response.data.len());
         let stream = upstream.as_ref().and_then(|result| result.as_ref().ok());
         let forwarding = released && !probe.candidate();
         tokio::select! {
@@ -169,7 +179,7 @@ async fn forward(
             ) => {
                 let state = state.context("poll client")?;
                 if state.is_readable() {
-                    match client.try_read(&mut buffer) {
+                    match client.try_read(&mut buffer[..read]) {
                         Ok(0) => {
                             closed = true;
                             decision = Some(Protocol::Tcp);
@@ -200,7 +210,7 @@ async fn forward(
                 let state = state.context("poll upstream")?;
                 let stream = stream.expect("upstream ready");
                 if state.is_readable() {
-                    match stream.try_read(&mut buffer) {
+                    match stream.try_read(&mut buffer[..receive]) {
                         Ok(0) => {
                             closed = true;
                             decision = Some(Protocol::Tcp);
