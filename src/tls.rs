@@ -227,7 +227,7 @@ pub fn start(data: &[u8]) -> Result<usize, Parse> {
 }
 
 pub struct ServerHello {
-    sequence: u32,
+    pub sequence: u32,
     pending: Vec<(u32, Vec<u8>)>,
     header: Vec<u8>,
     remaining: usize,

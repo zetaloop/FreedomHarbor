@@ -49,6 +49,12 @@ struct Hello {
     started: bool,
 }
 
+impl Hello {
+    fn end(&self) -> u64 {
+        self.position + self.data.len() as u64
+    }
+}
+
 struct Request {
     position: u64,
     start: u64,
@@ -374,18 +380,25 @@ fn process(
             }
             if packet.reply
                 && tcp.ack
-                && flow.request.is_some()
-                && flow.server.is_none()
-                && flow.hello.is_none()
                 && let Some((sequence, reference)) = flow.position
             {
                 let distance = i64::from(tcp.acknowledgment_number.wrapping_sub(sequence) as i32);
-                if let Some(position) = reference.checked_add_signed(distance)
-                    && position <= reference
-                {
-                    flow.layouts.retain(|layout| layout.range.end > position);
-                    if flow.mark & STATE == HANDSHAKE && flow.layouts.is_empty() {
-                        flow.mark &= !STATE;
+                if let Some(position) = reference.checked_add_signed(distance) {
+                    // Bytes acknowledged beyond a gap were delivered without being queued.
+                    if let Some(hello) = &flow.hello
+                        && position > hello.end()
+                    {
+                        if flow.server.is_none() {
+                            flow.mark = (flow.mark & !STATE) | hello.mark;
+                        }
+                        flow.hello = None;
+                        debug!("client handshake observation interrupted");
+                    }
+                    if position <= reference && flow.request.is_some() && flow.server.is_none() {
+                        flow.layouts.retain(|layout| layout.range.end > position);
+                        if flow.mark & STATE == HANDSHAKE && flow.layouts.is_empty() {
+                            flow.mark &= !STATE;
+                        }
                     }
                 }
             }
@@ -410,6 +423,15 @@ fn process(
                     debug!(established, "TLS server hello observed");
                 }
                 return Ok(Action::Accept);
+            }
+            if tcp.ack
+                && let Some(server) = &flow.server
+                && tcp.acknowledgment_number.wrapping_sub(server.sequence) as i32 > 0
+            {
+                flow.server = None;
+                flow.hello = None;
+                flow.mark &= !STATE;
+                debug!("server handshake observation interrupted");
             }
             let (sequence, reference) = flow.position.unwrap_or((tcp.sequence_number, 0));
             let delta = tcp.sequence_number.wrapping_sub(sequence);
@@ -500,7 +522,7 @@ fn process(
                 flow.mark = (flow.mark & !STATE) | HANDSHAKE;
             }
             if let Some(mut hello) = flow.hello.take() {
-                let contiguous = hello.position + hello.data.len() as u64;
+                let contiguous = hello.end();
                 if position > contiguous {
                     hello.packets.push((position, frame.payload.to_vec()));
                 } else if end > contiguous {
@@ -511,7 +533,7 @@ fn process(
                 hello.packets.sort_by_key(|&(position, _)| position);
                 let mut consumed = 0;
                 for (start, data) in &hello.packets {
-                    let contiguous = hello.position + hello.data.len() as u64;
+                    let contiguous = hello.end();
                     if *start > contiguous {
                         break;
                     }
@@ -522,7 +544,7 @@ fn process(
                     consumed += 1;
                 }
                 hello.packets.drain(..consumed);
-                layout.range = hello.position..hello.position + hello.data.len() as u64;
+                layout.range = hello.position..hello.end();
                 if config.mmtls {
                     match mmtls::hello(&hello.data) {
                         Ok(_) => {
